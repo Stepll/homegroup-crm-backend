@@ -8,6 +8,7 @@ public class AttendanceMeta
     public DateOnly MeetingDate { get; set; }
     public int GuestCount { get; set; }
     public string? GuestInfo { get; set; }
+    public List<string> GuestNames { get; set; } = [];
     public string? Notes { get; set; }
     public bool IsCancelled { get; set; }
 }

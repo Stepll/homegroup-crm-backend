@@ -193,6 +193,8 @@ Permission: `groups.schedule.manage`
 - Унікальний ключ: (HomeGroupId, MeetingDate)
 - `GuestCount` — кількість гостей на зустрічі
 - `GuestInfo` — довільний текст про гостей
+- `GuestNames` (text[]) — імена гостей. `GuestCount` ≥ кількості імен, бо не всі гості мають бути названі.
+  `POST /attendance/meta` без `guestNames` лишає збережені імена, `[]` очищає
 
 ### Plans & Templates
 - `PlanTemplate` — глобальний шаблон плану (не прив'язаний до групи)
@@ -386,8 +388,8 @@ GET  /api/v1/attendance/dates       — ?groupId= → string[] (union of all kno
 POST /api/v1/attendance             — { homeGroupId, meetingDate,
                                         entries: [{personId?, userId?, wasPresent}] }
 POST /api/v1/attendance/bulk        — { homeGroupId, entries: [{date, personId?, userId?, wasPresent}] }
-GET  /api/v1/attendance/meta        — ?groupId=&date= → { guestCount, guestInfo, notes, isCancelled }
-POST /api/v1/attendance/meta        — { homeGroupId, meetingDate, guestCount, guestInfo?, notes?, isCancelled }
+GET  /api/v1/attendance/meta        — ?groupId=&date= → { guestCount, guestInfo, notes, isCancelled, guestNames }
+POST /api/v1/attendance/meta        — { homeGroupId, meetingDate, guestCount, guestInfo?, notes?, isCancelled, guestNames? }
 GET  /api/v1/attendance/dots        — ?groupId=&limit=5 → AttendanceDotsResponse
                                       фільтрує MeetingDate <= today
 DELETE /api/v1/attendance/meeting   — ?groupId=&date= (тільки майбутні зустрічі)
@@ -635,6 +637,9 @@ Recurring HomeGroup events є "ghost" — прозорі події-шаблон
     + AnonymousPolls table (Id, HomeGroupId FK Cascade, StartedByUserId? FK SetNull,
       DestinationChatId bigint, StartedAt, ExpiresAt)
       Index on (HomeGroupId, ExpiresAt)
+
+24. `AddChurchServiceRecords` — ChurchServiceRecords table
+25. `AddAttendanceGuestNames` — AttendanceMetas.GuestNames (text[], default порожній масив)
 
 ## Startup Data Migrations (Program.cs `MigrateLegacyScheduleData`)
 Запускається при старті після `Database.Migrate()`:

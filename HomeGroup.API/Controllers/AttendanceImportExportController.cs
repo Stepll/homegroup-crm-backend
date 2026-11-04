@@ -617,7 +617,7 @@ public class AttendanceImportExportController(AppDbContext db, AttendanceExcelSe
                 if (meta is not null)
                 {
                     if (useFileCancel) meta.IsCancelled = fileCancelled;
-                    if (useFileGuests) meta.GuestCount = fileGuests;
+                    if (useFileGuests) meta.GuestCount = Math.Max(fileGuests, meta.GuestNames.Count);
                     if (useFileNotes && !string.IsNullOrWhiteSpace(fileNotes))
                     {
                         meta.GuestInfo = null;

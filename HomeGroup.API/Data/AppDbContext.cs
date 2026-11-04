@@ -116,6 +116,10 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasIndex(m => new { m.HomeGroupId, m.MeetingDate })
             .IsUnique();
 
+        modelBuilder.Entity<AttendanceMeta>()
+            .Property(m => m.GuestNames)
+            .HasDefaultValueSql("'{}'");
+
         modelBuilder.Entity<HomeGroupEntity>()
             .HasOne(g => g.Leader)
             .WithMany()

@@ -216,7 +216,7 @@ public class AttendanceController(AppDbContext db) : ControllerBase
         var meta = await db.AttendanceMetas
             .FirstOrDefaultAsync(m => m.HomeGroupId == groupId && m.MeetingDate == date);
         return Ok(new AttendanceMetaResponse(
-            meta?.GuestCount ?? 0, meta?.GuestInfo, meta?.Notes, meta?.IsCancelled ?? false));
+            meta?.GuestCount ?? 0, meta?.GuestInfo, meta?.Notes, meta?.IsCancelled ?? false, meta?.GuestNames ?? []));
     }
 
     [HttpPost("meta")]
@@ -234,7 +234,6 @@ public class AttendanceController(AppDbContext db) : ControllerBase
             {
                 HomeGroupId = request.HomeGroupId,
                 MeetingDate = request.MeetingDate,
-                GuestCount = request.GuestCount,
                 GuestInfo = request.GuestInfo?.Trim(),
                 Notes = request.Notes?.Trim(),
                 IsCancelled = request.IsCancelled,
@@ -243,11 +242,19 @@ public class AttendanceController(AppDbContext db) : ControllerBase
         }
         else
         {
-            meta.GuestCount = request.GuestCount;
             meta.GuestInfo = request.GuestInfo?.Trim();
             meta.Notes = request.Notes?.Trim();
             meta.IsCancelled = request.IsCancelled;
         }
+
+        // GuestNames omitted = keep what is stored. Not every guest has to be named,
+        // but the count can never be lower than the number of names.
+        if (request.GuestNames is not null)
+            meta.GuestNames = request.GuestNames
+                .Select(n => n.Trim())
+                .Where(n => n.Length > 0)
+                .ToList();
+        meta.GuestCount = Math.Max(request.GuestCount, meta.GuestNames.Count);
 
         // Sync cancellation to CalendarEvent (IsHomeGroupMeeting flag)
         if (wasCancelled != request.IsCancelled)
@@ -438,7 +445,8 @@ public class AttendanceController(AppDbContext db) : ControllerBase
                 m?.GuestInfo,
                 m?.Notes,
                 isCancelled,
-                dbDateSet.Contains(d));
+                dbDateSet.Contains(d),
+                m?.GuestNames ?? []);
         }).ToList();
 
         // Load all members: persons + admins

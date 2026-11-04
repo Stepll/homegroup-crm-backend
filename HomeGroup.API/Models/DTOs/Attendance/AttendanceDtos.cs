@@ -8,9 +8,9 @@ public record AttendanceResponse(long Id, long? PersonId, long? UserId, string M
 
 public record AttendanceSummary(DateOnly MeetingDate, int TotalMembers, int PresentCount, double AttendanceRate);
 
-public record AttendanceMetaResponse(int GuestCount, string? GuestInfo, string? Notes, bool IsCancelled);
+public record AttendanceMetaResponse(int GuestCount, string? GuestInfo, string? Notes, bool IsCancelled, List<string> GuestNames);
 
-public record SaveAttendanceMetaRequest(long HomeGroupId, DateOnly MeetingDate, int GuestCount, string? GuestInfo, string? Notes, bool IsCancelled);
+public record SaveAttendanceMetaRequest(long HomeGroupId, DateOnly MeetingDate, int GuestCount, string? GuestInfo, string? Notes, bool IsCancelled, List<string>? GuestNames = null);
 
 // Attendance table (GET /groups/:id/attendance-table)
 
@@ -25,7 +25,8 @@ public record AttendanceTableMeeting(
     string? GuestInfo,
     string? Notes,
     bool IsCancelled,
-    bool IsInDb);
+    bool IsInDb,
+    List<string> GuestNames);
 
 public record AttendanceTableMember(
     long? PersonId,
