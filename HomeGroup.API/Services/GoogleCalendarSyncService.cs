@@ -10,13 +10,34 @@ namespace HomeGroup.API.Services;
 
 public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
 {
+    // The daily job and the manual button must not run together: both would insert the same new events.
+    private static readonly SemaphoreSlim Gate = new(1, 1);
+
+    // docker-compose passes unset variables as empty strings
+    public static bool IsConfigured(IConfiguration config) =>
+        !string.IsNullOrWhiteSpace(config["Google:CalendarId"])
+        && !string.IsNullOrWhiteSpace(config["Google:ServiceAccountJson"]);
+
     public async Task<int> SyncAsync()
     {
-        var calendarId = config["Google:CalendarId"]
-            ?? throw new InvalidOperationException("Google:CalendarId is not configured");
+        if (!IsConfigured(config))
+            throw new InvalidOperationException("Google:CalendarId or Google:ServiceAccountJson is not configured");
 
-        var serviceAccountJson = config["Google:ServiceAccountJson"]
-            ?? throw new InvalidOperationException("Google:ServiceAccountJson is not configured");
+        await Gate.WaitAsync();
+        try
+        {
+            return await SyncCoreAsync();
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    private async Task<int> SyncCoreAsync()
+    {
+        var calendarId = config["Google:CalendarId"]!;
+        var serviceAccountJson = config["Google:ServiceAccountJson"]!;
 
         var credential = GoogleCredential
             .FromJson(serviceAccountJson)
@@ -28,13 +49,16 @@ public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
             ApplicationName = "HomeGroup CRM",
         });
 
+        var windowStart = DateTimeOffset.UtcNow.AddMonths(-1);
+        var windowEnd = DateTimeOffset.UtcNow.AddMonths(6);
+
         var allEvents = new List<Event>();
         string? pageToken = null;
         do
         {
             var listRequest = service.Events.List(calendarId);
-            listRequest.TimeMinDateTimeOffset = DateTimeOffset.UtcNow.AddMonths(-1);
-            listRequest.TimeMaxDateTimeOffset = DateTimeOffset.UtcNow.AddMonths(6);
+            listRequest.TimeMinDateTimeOffset = windowStart;
+            listRequest.TimeMaxDateTimeOffset = windowEnd;
             listRequest.SingleEvents = true;
             listRequest.OrderBy = EventsResource.ListRequest.OrderByEnum.StartTime;
             listRequest.MaxResults = 2500;
@@ -52,7 +76,8 @@ public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
 
         var existingByGoogleId = existing
             .Where(e => e.GoogleEventId != null)
-            .ToDictionary(e => e.GoogleEventId!);
+            .GroupBy(e => e.GoogleEventId!)
+            .ToDictionary(g => g.Key, g => g.First());
 
         var seenIds = new HashSet<string>();
         var syncedCount = 0;
@@ -93,9 +118,11 @@ public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
             syncedCount++;
         }
 
+        // Google returned only this window, so an older event missing from the response is not deleted there.
+        var oldestCovered = DateOnly.FromDateTime(MeetingScheduleService.ToKyiv(windowStart).DateTime).AddDays(1);
         foreach (var evt in existing)
         {
-            if (evt.GoogleEventId != null && !seenIds.Contains(evt.GoogleEventId))
+            if (evt.GoogleEventId != null && evt.Date >= oldestCovered && !seenIds.Contains(evt.GoogleEventId))
                 db.CalendarEvents.Remove(evt);
         }
 
@@ -113,8 +140,10 @@ public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
         {
             if (DateTimeOffset.TryParse(ge.Start.DateTimeRaw, out var dto))
             {
-                date = DateOnly.FromDateTime(dto.DateTime);
-                startTime = TimeOnly.FromDateTime(dto.DateTime);
+                // Google may answer in UTC or in the event's own time zone
+                var local = MeetingScheduleService.ToKyiv(dto).DateTime;
+                date = DateOnly.FromDateTime(local);
+                startTime = TimeOnly.FromDateTime(local);
             }
         }
         else if (!string.IsNullOrEmpty(ge.Start?.Date))
@@ -125,7 +154,7 @@ public class GoogleCalendarSyncService(AppDbContext db, IConfiguration config)
         if (!string.IsNullOrEmpty(ge.End?.DateTimeRaw))
         {
             if (DateTimeOffset.TryParse(ge.End.DateTimeRaw, out var dto))
-                endTime = TimeOnly.FromDateTime(dto.DateTime);
+                endTime = TimeOnly.FromDateTime(MeetingScheduleService.ToKyiv(dto).DateTime);
         }
 
         return (date, startTime, endTime);

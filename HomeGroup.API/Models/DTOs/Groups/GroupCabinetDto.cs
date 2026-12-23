@@ -13,7 +13,10 @@ public record GroupCabinetResponse(
     List<CabinetCalendarEvent>? NextMeetingEvents = null,
     List<CabinetCalendarEvent>? NextMeetingConflicts = null,
     bool AutoBookEnabled = false,
-    string? PrevScheduledMeetingDate = null);
+    string? PrevScheduledMeetingDate = null,
+    string? NextMeetingTime = null,
+    string? PrevScheduledMeetingTime = null,
+    string? PrevScheduledMeetingEndTime = null);
 
 public record CabinetGroupInfo(
     long Id, string Name, string Color,
@@ -31,6 +34,13 @@ public record CabinetCalendarEvent(
     long? RoomId,
     string? RoomColor,
     string? HomeGroupColor);
+
+/// <summary>Days the next meeting can be moved to.</summary>
+public record MoveOptionsResponse(string? NextMeetingDate, string? MeetingTime, List<MoveOptionDay> Days);
+
+/// <param name="Conflicts">Titles of events overlapping the meeting time on that day.</param>
+/// <param name="ReplacesMeetingDate">Another week's meeting that would no longer take place.</param>
+public record MoveOptionDay(string Date, List<string> Conflicts, string? ReplacesMeetingDate);
 
 public record CabinetAttendanceSummary(int Present, int Total);
 

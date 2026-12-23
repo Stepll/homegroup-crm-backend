@@ -6,6 +6,7 @@ using HomeGroup.API.Models.DTOs.People;
 using HomeGroup.API.Models.DTOs.PersonStatuses;
 using HomeGroup.API.Models.DTOs.Planning;
 using HomeGroup.API.Models.Entities;
+using HomeGroup.API.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -15,20 +16,9 @@ namespace HomeGroup.API.Controllers;
 [ApiController]
 [Route("api/v1/groups")]
 [Authorize]
-public class GroupsController(AppDbContext db) : ControllerBase
+public class GroupsController(AppDbContext db, MeetingScheduleService schedule) : ControllerBase
 {
-    // Meeting times are stored as Kyiv local time strings (e.g. "18:00").
-    // Use Kyiv local for all today/nowTime comparisons so meeting-day logic
-    // (ComputeNextMeeting / ComputeLastMeeting) works correctly across timezones.
-    private static readonly TimeZoneInfo KyivTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Kyiv");
-
-    private static (DateOnly Today, TimeOnly NowTime) KyivNow()
-    {
-        var local = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, KyivTz);
-        return (DateOnly.FromDateTime(local), TimeOnly.FromDateTime(local));
-    }
-
-    private static DateOnly KyivToday() => KyivNow().Today;
+    private static DateOnly KyivToday() => MeetingScheduleService.KyivToday();
 
     [HttpGet]
     public async Task<ActionResult<List<GroupResponse>>> GetAll()
@@ -39,15 +29,12 @@ public class GroupsController(AppDbContext db) : ControllerBase
             .OrderBy(g => g.Name)
             .ToListAsync();
 
-        var (today, nowTime) = KyivNow();
+        var now = MeetingScheduleService.KyivNow();
+        var overrides = await schedule.LoadOverridesAsync(raw.Select(g => g.Id).ToList());
 
         var groups = raw.Select(g =>
         {
-            var computed = ComputeNextMeeting(g.MeetingDay, g.MeetingTime, today, nowTime);
-            var nextMeetingDate = g.NextMeetingOverrideDate is not null
-                && DateOnly.TryParse(g.NextMeetingOverrideDate, out var ov) && ov >= today
-                ? g.NextMeetingOverrideDate
-                : computed?.ToString("yyyy-MM-dd");
+            var nextMeetingDate = MeetingScheduleService.FindNext(g, overrides[g.Id].ToList(), now)?.Date.ToString("yyyy-MM-dd");
             return new GroupResponse(
                 g.Id, g.Name, g.Description, g.Color, g.MeetingDay, g.MeetingTime, g.Location,
                 g.LeaderId, g.Leader?.Name, g.IsActive, g.Members.Count, g.TelegramGroupId, g.MeetingEndTime,
@@ -69,7 +56,7 @@ public class GroupsController(AppDbContext db) : ControllerBase
 
         return Ok(new GroupResponse(
             group.Id, group.Name, group.Description, group.Color, group.MeetingDay, group.MeetingTime, group.Location,
-            group.LeaderId, group.Leader?.Name, group.IsActive, group.Members.Count, group.TelegramGroupId));
+            group.LeaderId, group.Leader?.Name, group.IsActive, group.Members.Count, group.TelegramGroupId, group.MeetingEndTime));
     }
 
     [HttpGet("{id}/members")]
@@ -90,7 +77,7 @@ public class GroupsController(AppDbContext db) : ControllerBase
             m.Person.PrimaryGroupId, m.Person.PrimaryGroup?.Name, m.Person.PrimaryGroup?.Color,
             m.Person.CreatedAt, false, null, null,
             m.Person.OversightUser != null ? m.Person.OversightUser.Name + (m.Person.OversightUser.LastName != null ? " " + m.Person.OversightUser.LastName : "") : null,
-            m.JoinedAt)).ToList();
+            m.JoinedAt, Telegram: m.Person.Telegram, TelegramChatId: m.Person.TelegramChatId)).ToList();
 
         // Active admin members
         var adminMembers = await db.Users
@@ -115,7 +102,8 @@ public class GroupsController(AppDbContext db) : ControllerBase
             return new GroupMemberResponse(
                 u.Id, u.Name, u.LastName, u.Phone, u.Email, u.Notes,
                 status, u.PrimaryGroupId, u.PrimaryGroup?.Name, u.PrimaryGroup?.Color,
-                u.CreatedAt, true, u.Id, roleTag, null, joinedAt);
+                u.CreatedAt, true, u.Id, roleTag, null, joinedAt,
+                Telegram: u.Telegram, TelegramChatId: u.TelegramChatId);
         }).ToList();
 
         // Past members from history
@@ -222,6 +210,7 @@ public class GroupsController(AppDbContext db) : ControllerBase
         var group = await db.HomeGroups.Include(g => g.Leader).Include(g => g.Members).FirstOrDefaultAsync(g => g.Id == id);
         if (group is null) return NotFound();
 
+        var (oldDay, oldTime, oldEndTime) = (group.MeetingDay, group.MeetingTime, group.MeetingEndTime);
         group.Name = request.Name;
         group.Description = request.Description;
         group.Color = request.Color;
@@ -233,9 +222,36 @@ public class GroupsController(AppDbContext db) : ControllerBase
         group.IsActive = request.IsActive;
         group.TelegramGroupId = request.TelegramGroupId;
 
+        await RealignFutureBookings(group, oldDay, oldTime, oldEndTime);
         await db.SaveChangesAsync();
         await SyncGroupCalendarEvent(group, db);
         return Ok(new GroupResponse(group.Id, group.Name, group.Description, group.Color, group.MeetingDay, group.MeetingTime, group.Location, group.LeaderId, group.Leader?.Name, group.IsActive, group.Members.Count, group.TelegramGroupId, group.MeetingEndTime));
+    }
+
+    // Room bookings pin a meeting to its date and time. When the group's usual day or time changes,
+    // future bookings made for the old one must follow, or the old slot would stay on the schedule.
+    private async Task RealignFutureBookings(HomeGroupEntity group, string? oldDay, string? oldTime, string? oldEndTime)
+    {
+        var dayChanged = MeetingScheduleService.TryParseDay(oldDay, out var oldDow)
+            && !(MeetingScheduleService.TryParseDay(group.MeetingDay, out var newDow) && newDow == oldDow);
+        var oldStart = MeetingScheduleService.ParseTime(oldTime);
+        var oldEnd = MeetingScheduleService.ParseTime(oldEndTime);
+        var newStart = MeetingScheduleService.ParseTime(group.MeetingTime);
+        var newEnd = MeetingScheduleService.ParseTime(group.MeetingEndTime);
+        if (!dayChanged && oldStart == newStart && oldEnd == newEnd) return;
+
+        var today = KyivToday();
+        var future = await db.CalendarEvents
+            .Where(e => e.Type == CalendarEventType.HomeGroup && !e.IsRecurring && e.HomeGroupId == group.Id
+                && e.IsHomeGroupMeeting == true && e.Date >= today)
+            .ToListAsync();
+        foreach (var e in future)
+        {
+            if (dayChanged && e.MovedFromDate is null && e.Date!.Value.DayOfWeek == oldDow)
+                db.CalendarEvents.Remove(e);
+            else if (e.StartTime == oldStart)
+                (e.StartTime, e.EndTime) = (newStart, newEnd);
+        }
     }
 
     [HttpDelete("{id}")]
@@ -941,9 +957,11 @@ public class GroupsController(AppDbContext db) : ControllerBase
         var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == id);
         if (group is null) return NotFound();
 
-        var (today, nowTime) = KyivNow();
-
-        var nextMeeting = ComputeNextMeeting(group.MeetingDay, group.MeetingTime, today, nowTime);
+        var now = MeetingScheduleService.KyivNow();
+        var today = DateOnly.FromDateTime(now);
+        var overrides = await schedule.LoadOverridesAsync(id);
+        var nextMeeting = MeetingScheduleService.FindNext(group, overrides, now);
+        var prevMeeting = MeetingScheduleService.FindPrevious(group, overrides, now);
 
         // Last meeting = most recent date with actual attendance records
         var lastMeeting = await db.Attendances
@@ -1034,12 +1052,7 @@ public class GroupsController(AppDbContext db) : ControllerBase
 
         var stats = new CabinetStats(avgRate, prevAvgRate, newMembers, prevNewMembers, totalMembers, prevTotalMembers);
 
-        // Use one-time override date if set and not yet expired
-        var nextMeetingStr = group.NextMeetingOverrideDate is not null
-            && DateOnly.TryParse(group.NextMeetingOverrideDate, out var overrideDate)
-            && overrideDate >= today
-            ? group.NextMeetingOverrideDate
-            : nextMeeting?.ToString("yyyy-MM-dd");
+        var nextMeetingStr = nextMeeting?.Date.ToString("yyyy-MM-dd");
 
         var hasPlan = nextMeetingStr != null && await db.MeetingPlans
             .AnyAsync(p => p.HomeGroupId == id && p.MeetingDate == nextMeetingStr);
@@ -1049,8 +1062,9 @@ public class GroupsController(AppDbContext db) : ControllerBase
         List<CabinetCalendarEvent> nextMeetingEvents = [];
         List<CabinetCalendarEvent> nextMeetingConflicts = [];
 
-        if (nextMeetingStr != null && DateOnly.TryParse(nextMeetingStr, out var nextDate))
+        if (nextMeeting is not null)
         {
+            var nextDate = nextMeeting.Date;
             // Cleanup stale past non-recurring booking events for this group.
             // KEEP schedule overrides (IsHomeGroupMeeting != null = real meeting or cancellation marker)
             // and any event linked via MovedFromDate/MovedToDate.
@@ -1114,6 +1128,8 @@ public class GroupsController(AppDbContext db) : ControllerBase
                     (!e.IsRecurring && e.Date == nextDate) ||
                     (e.IsRecurring && e.RecurringDayOfWeek == (int)nextDate.DayOfWeek))
                 .Where(e => !(e.Type == CalendarEventType.HomeGroup && e.HomeGroupId == id))
+                // Cancelled meetings of other groups no longer occupy their room
+                .Where(e => e.IsHomeGroupMeeting != false)
                 .ToListAsync();
 
             // Determine suppressed recurring events (other groups where a marker exists for nextDate's week)
@@ -1129,49 +1145,9 @@ public class GroupsController(AppDbContext db) : ControllerBase
                 .Where(e => !e.IsRecurring || !suppressedGroupIds.Contains(e.HomeGroupId ?? -1))
                 .ToList();
 
-            nextMeetingEvents = eventsOnDate.Select(e => new CabinetCalendarEvent(
-                e.Id, e.Title, e.Type.ToString(),
-                e.StartTime?.ToString("HH:mm"), e.EndTime?.ToString("HH:mm"),
-                e.RoomId, e.Room?.Color, e.HomeGroup?.Color
-            )).ToList();
-
-            // Detect conflicts: events overlapping with the group's meeting time
-            if (TimeOnly.TryParse(group.MeetingTime, out var mStart))
-            {
-                var mStartMin = mStart.Hour * 60 + mStart.Minute;
-                var mEndMin = TimeOnly.TryParse(group.MeetingEndTime, out var mEnd)
-                    ? mEnd.Hour * 60 + mEnd.Minute
-                    : mStartMin + 120;
-
-                nextMeetingConflicts = nextMeetingEvents
-                    .Where(e =>
-                    {
-                        // Only warn for non-HomeGroup events (Recurring, Global, Google)
-                        if (e.Type == "HomeGroup") return false;
-                        if (e.StartTime == null) return false;
-                        var sp = e.StartTime.Split(':');
-                        var eStart = int.Parse(sp[0]) * 60 + int.Parse(sp[1]);
-                        var eEnd = eStart + 120;
-                        if (e.EndTime != null)
-                        {
-                            var ep = e.EndTime.Split(':');
-                            eEnd = int.Parse(ep[0]) * 60 + int.Parse(ep[1]);
-                        }
-                        return eStart < mEndMin && mStartMin < eEnd;
-                    })
-                    .ToList();
-            }
-        }
-
-        var schedPrev = ComputeLastMeeting(group.MeetingDay, group.MeetingTime, today, nowTime);
-        DateOnly? prevScheduled = schedPrev;
-        if (group.NextMeetingOverrideDate is not null
-            && DateOnly.TryParse(group.NextMeetingOverrideDate, out var overridePrev))
-        {
-            var overridePassed = overridePrev < today
-                || (overridePrev == today && (!TimeOnly.TryParse(group.MeetingTime, out var mt) || nowTime >= mt));
-            if (overridePassed && (schedPrev is null || overridePrev >= schedPrev))
-                prevScheduled = overridePrev;
+            nextMeetingEvents = eventsOnDate.Select(ToCabinetEvent).ToList();
+            nextMeetingConflicts = MeetingScheduleService.FindConflicts(eventsOnDate, nextMeeting)
+                .Select(ToCabinetEvent).ToList();
         }
 
         return Ok(new GroupCabinetResponse(
@@ -1187,7 +1163,62 @@ public class GroupsController(AppDbContext db) : ControllerBase
             nextMeetingEvents,
             nextMeetingConflicts,
             group.AutoBookRoomId.HasValue,
-            prevScheduled?.ToString("yyyy-MM-dd")));
+            prevMeeting?.Date.ToString("yyyy-MM-dd"),
+            nextMeeting?.Start?.ToString("HH:mm"),
+            prevMeeting?.Start?.ToString("HH:mm"),
+            prevMeeting?.End?.ToString("HH:mm")));
+    }
+
+    private static CabinetCalendarEvent ToCabinetEvent(CalendarEvent e) => new(
+        e.Id, e.Title, e.Type.ToString(),
+        e.StartTime?.ToString("HH:mm"), e.EndTime?.ToString("HH:mm"),
+        e.RoomId, e.Room?.Color, e.HomeGroup?.Color);
+
+    [HttpGet("{id}/move-options")]
+    [RequirePermission("groups.nextMeeting.manage")]
+    public async Task<ActionResult<MoveOptionsResponse>> GetMoveOptions(long id)
+    {
+        var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == id);
+        if (group is null) return NotFound();
+
+        var now = MeetingScheduleService.KyivNow();
+        var overrides = await schedule.LoadOverridesAsync(id);
+        var next = MeetingScheduleService.FindNext(group, overrides, now);
+        if (next is null) return Ok(new MoveOptionsResponse(null, null, []));
+
+        // From today until a week after the meeting
+        var today = DateOnly.FromDateTime(now);
+        var last = next.Date.AddDays(7);
+        var meetings = MeetingScheduleService.Build(group, overrides, today, last.AddDays(7));
+        var events = await db.CalendarEvents
+            .Where(e => e.Type != CalendarEventType.HomeGroup
+                && (e.IsRecurring || (e.Date >= today && e.Date <= last)))
+            .ToListAsync();
+
+        var start = MeetingScheduleService.ParseTime(group.MeetingTime);
+        var end = MeetingScheduleService.ParseTime(group.MeetingEndTime);
+        var days = new List<MoveOptionDay>();
+        for (var date = today; date <= last; date = date.AddDays(1))
+        {
+            if (meetings.Any(m => m.Date == date)) continue;
+            if (date == today && (start is null || TimeOnly.FromDateTime(now) >= start)) continue;
+
+            // See what the schedule would look like after the move
+            var moved = overrides.Where(e => e.Date != next.Date && e.Date != date)
+                .Append(new CalendarEvent { Date = next.Date, IsHomeGroupMeeting = false, MovedToDate = date })
+                .Append(new CalendarEvent { Date = date, IsHomeGroupMeeting = true, MovedFromDate = next.Date })
+                .ToList();
+            var after = MeetingScheduleService.Build(group, moved, today, last.AddDays(7));
+            var replaced = meetings.FirstOrDefault(m => m.Date != next.Date && after.All(a => a.Date != m.Date));
+
+            days.Add(new MoveOptionDay(
+                date.ToString("yyyy-MM-dd"),
+                MeetingScheduleService.FindConflicts(events, new ScheduledMeeting(date, start, end))
+                    .Select(e => e.Title).ToList(),
+                replaced?.Date.ToString("yyyy-MM-dd")));
+        }
+
+        return Ok(new MoveOptionsResponse(next.Date.ToString("yyyy-MM-dd"), next.Start?.ToString("HH:mm"), days));
     }
 
     [HttpGet("stats/all")]
@@ -1371,108 +1402,23 @@ public class GroupsController(AppDbContext db) : ControllerBase
     {
         var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == id);
         if (group is null) return NotFound();
-        group.NextMeetingOverrideDate = request.Date;
+        if (!DateOnly.TryParse(request.Date, out var newDate))
+            return BadRequest(new { message = "Некоректна дата" });
 
-        // Move plan and calendar booking from old date to new date if both are provided
-        if (!string.IsNullOrEmpty(request.OldDate) && !string.IsNullOrEmpty(request.Date)
-            && DateOnly.TryParse(request.OldDate, out var oldDateOnly)
-            && DateOnly.TryParse(request.Date, out var newDateOnly))
+        DateOnly oldDate;
+        if (string.IsNullOrEmpty(request.OldDate))
         {
-            // Move plan
-            var plan = await db.MeetingPlans
-                .FirstOrDefaultAsync(p => p.HomeGroupId == id && p.MeetingDate == request.OldDate);
-            if (plan is not null)
-            {
-                var existingPlan = await db.MeetingPlans
-                    .Include(p => p.Blocks)
-                    .FirstOrDefaultAsync(p => p.HomeGroupId == id && p.MeetingDate == request.Date);
-                if (existingPlan is not null)
-                {
-                    db.MeetingPlanBlocks.RemoveRange(existingPlan.Blocks);
-                    db.MeetingPlans.Remove(existingPlan);
-                }
-                plan.MeetingDate = request.Date;
-            }
-
-            // Compute start/end time for the rescheduled meeting
-            TimeOnly? newStartTime = null;
-            TimeOnly? newEndTime = null;
-
-            if (!string.IsNullOrEmpty(request.Time) && TimeOnly.TryParse(request.Time, out var reqTime))
-                newStartTime = reqTime;
-            else if (!string.IsNullOrEmpty(group.MeetingTime) && TimeOnly.TryParse(group.MeetingTime, out var grpTime))
-                newStartTime = grpTime;
-
-            if (newStartTime.HasValue
-                && !string.IsNullOrEmpty(group.MeetingTime) && TimeOnly.TryParse(group.MeetingTime, out var origStart)
-                && !string.IsNullOrEmpty(group.MeetingEndTime) && TimeOnly.TryParse(group.MeetingEndTime, out var origEnd))
-            {
-                newEndTime = newStartTime.Value.Add(origEnd - origStart);
-            }
-
-            var oldDateEvent = await db.CalendarEvents
-                .FirstOrDefaultAsync(e => e.Type == CalendarEventType.HomeGroup
-                    && !e.IsRecurring && e.HomeGroupId == id && e.Date == oldDateOnly);
-
-            var newDateEvent = await db.CalendarEvents
-                .FirstOrDefaultAsync(e => e.Type == CalendarEventType.HomeGroup
-                    && !e.IsRecurring && e.HomeGroupId == id && e.Date == newDateOnly);
-
-            // Transfer room and remove old event (unless it's already a suppression marker)
-            long? transferredRoomId = null;
-            if (oldDateEvent is not null && oldDateEvent.IsHomeGroupMeeting != false)
-            {
-                transferredRoomId = oldDateEvent.RoomId;
-                db.CalendarEvents.Remove(oldDateEvent);
-                db.CalendarEvents.Add(new CalendarEvent
-                {
-                    Type = CalendarEventType.HomeGroup,
-                    HomeGroupId = id,
-                    IsRecurring = false,
-                    Date = oldDateOnly,
-                    IsHomeGroupMeeting = false,
-                    Title = group.Name,
-                });
-            }
-            else if (oldDateEvent is null)
-            {
-                db.CalendarEvents.Add(new CalendarEvent
-                {
-                    Type = CalendarEventType.HomeGroup,
-                    HomeGroupId = id,
-                    IsRecurring = false,
-                    Date = oldDateOnly,
-                    IsHomeGroupMeeting = false,
-                    Title = group.Name,
-                });
-            }
-
-            // Upsert real meeting event on new date
-            if (newDateEvent is not null)
-            {
-                newDateEvent.IsHomeGroupMeeting = true;
-                if (newStartTime.HasValue) newDateEvent.StartTime = newStartTime;
-                if (newEndTime.HasValue) newDateEvent.EndTime = newEndTime;
-                if (transferredRoomId.HasValue && !newDateEvent.RoomId.HasValue)
-                    newDateEvent.RoomId = transferredRoomId;
-            }
-            else
-            {
-                db.CalendarEvents.Add(new CalendarEvent
-                {
-                    Type = CalendarEventType.HomeGroup,
-                    HomeGroupId = id,
-                    IsRecurring = false,
-                    Date = newDateOnly,
-                    IsHomeGroupMeeting = true,
-                    Title = group.Name,
-                    StartTime = newStartTime,
-                    EndTime = newEndTime,
-                    RoomId = transferredRoomId,
-                });
-            }
+            var next = MeetingScheduleService.FindNext(
+                group, await schedule.LoadOverridesAsync(id), MeetingScheduleService.KyivNow());
+            oldDate = next?.Date ?? newDate;
+        }
+        else if (!DateOnly.TryParse(request.OldDate, out oldDate))
+        {
+            return BadRequest(new { message = "Некоректна дата" });
         }
 
+        await schedule.MoveAsync(group, oldDate, newDate, MeetingScheduleService.ParseTime(request.Time),
+            movePlan: true, moveAttendance: false);
         await db.SaveChangesAsync();
         return Ok();
     }
@@ -1484,29 +1430,12 @@ public class GroupsController(AppDbContext db) : ControllerBase
         var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == id);
         if (group is null) return NotFound();
 
-        var (today, nowTime) = KyivNow();
-
-        // Determine current next meeting (override or computed)
-        DateOnly currentNext;
-        if (group.NextMeetingOverrideDate is not null
-            && DateOnly.TryParse(group.NextMeetingOverrideDate, out var overrideDate)
-            && overrideDate >= today)
-        {
-            currentNext = overrideDate;
-        }
-        else
-        {
-            var computed = ComputeNextMeeting(group.MeetingDay, group.MeetingTime, today, nowTime);
-            if (computed is null) return BadRequest(new { message = "Не вказано день тижня для домашки" });
-            currentNext = computed.Value;
-        }
-
-        // Find next occurrence of meeting day AFTER currentNext
-        var nextAfter = ComputeNextMeeting(group.MeetingDay, group.MeetingTime, currentNext, TimeOnly.MinValue);
-        if (nextAfter is null) return BadRequest(new { message = "Не вказано день тижня для домашки" });
+        var now = MeetingScheduleService.KyivNow();
+        var next = MeetingScheduleService.FindNext(group, await schedule.LoadOverridesAsync(id), now);
+        if (next is null) return BadRequest(new { message = "Не вказано день тижня для домашки" });
 
         // Create/update cancellation marker to suppress ghost for the cancelled week
-        var cancelDate = currentNext;
+        var cancelDate = next.Date;
         var existingMarker = await db.CalendarEvents
             .FirstOrDefaultAsync(e => e.Type == CalendarEventType.HomeGroup && !e.IsRecurring
                                        && e.HomeGroupId == id && e.Date == cancelDate);
@@ -1527,9 +1456,9 @@ public class GroupsController(AppDbContext db) : ControllerBase
             existingMarker.IsHomeGroupMeeting = false;
         }
 
-        group.NextMeetingOverrideDate = nextAfter.Value.ToString("yyyy-MM-dd");
         await db.SaveChangesAsync();
-        return Ok(new { date = group.NextMeetingOverrideDate });
+        var following = MeetingScheduleService.FindNext(group, await schedule.LoadOverridesAsync(id), now);
+        return Ok(new { date = following?.Date.ToString("yyyy-MM-dd") });
     }
 
     [HttpDelete("{id}/plans/date/{date}")]
@@ -1625,54 +1554,8 @@ public class GroupsController(AppDbContext db) : ControllerBase
         return thisYear.DayNumber - today.DayNumber;
     }
 
-    // ── Meeting date helpers ──────────────────────────────────────────────────
-
-    private static readonly Dictionary<string, DayOfWeek> UkrDays = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["Понеділок"] = DayOfWeek.Monday,
-        ["Вівторок"] = DayOfWeek.Tuesday,
-        ["Середа"] = DayOfWeek.Wednesday,
-        ["Четвер"] = DayOfWeek.Thursday,
-        ["Пʼятниця"] = DayOfWeek.Friday,
-        ["П'ятниця"] = DayOfWeek.Friday,
-        ["Субота"] = DayOfWeek.Saturday,
-        ["Неділя"] = DayOfWeek.Sunday,
-    };
-
-    private static DateOnly? ComputeNextMeeting(string? meetingDay, string? meetingTime, DateOnly today, TimeOnly nowTime)
-    {
-        if (string.IsNullOrEmpty(meetingDay) || !UkrDays.TryGetValue(meetingDay, out var target)) return null;
-
-        var daysUntil = ((int)target - (int)today.DayOfWeek + 7) % 7;
-
-        if (daysUntil == 0)
-        {
-            // Today is the meeting day — if the meeting time has already passed, jump to next week.
-            // Otherwise, "next meeting" IS today.
-            if (TimeOnly.TryParse(meetingTime, out var mt) && nowTime >= mt)
-                daysUntil = 7;
-        }
-
-        return today.AddDays(daysUntil);
-    }
-
-    private static DateOnly? ComputeLastMeeting(string? meetingDay, string? meetingTime, DateOnly today, TimeOnly nowTime)
-    {
-        if (string.IsNullOrEmpty(meetingDay) || !UkrDays.TryGetValue(meetingDay, out var target)) return null;
-
-        var daysAgo = ((int)today.DayOfWeek - (int)target + 7) % 7;
-
-        if (daysAgo == 0)
-        {
-            // Today is the day — the meeting is today only if time has already passed
-            if (!TimeOnly.TryParse(meetingTime, out var mt) || nowTime < mt)
-                daysAgo = 7;
-        }
-
-        return today.AddDays(-daysAgo);
-    }
-
     [HttpPut("{id}/book-room")]
+    [RequirePermission("page.cabinet")]
     public async Task<IActionResult> BookRoom(long id, BookRoomRequest request)
     {
         var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == id);
@@ -1691,7 +1574,7 @@ public class GroupsController(AppDbContext db) : ControllerBase
             recurringEvent.RoomId = request.AutoBook ? request.RoomId : null;
         }
         else if (request.AutoBook && !string.IsNullOrEmpty(group.MeetingDay)
-                 && UkrDays.TryGetValue(group.MeetingDay, out var recurDow))
+                 && MeetingScheduleService.TryParseDay(group.MeetingDay, out var recurDow))
         {
             // Recurring event missing (group predates calendar feature) — create it now
             TimeOnly.TryParse(group.MeetingTime, out var rStart);
@@ -1739,7 +1622,14 @@ public class GroupsController(AppDbContext db) : ControllerBase
         }
         else if (booking is not null)
         {
-            db.CalendarEvents.Remove(booking);
+            // The booking may also be what holds a moved meeting on this date: then only free the room
+            var isUsualSlot = MeetingScheduleService.TryParseDay(group.MeetingDay, out var usualDow)
+                && date.DayOfWeek == usualDow
+                && booking.StartTime == MeetingScheduleService.ParseTime(group.MeetingTime);
+            if (isUsualSlot && booking.MovedFromDate is null && booking.IsHomeGroupMeeting != false)
+                db.CalendarEvents.Remove(booking);
+            else
+                booking.RoomId = null;
         }
 
         await db.SaveChangesAsync();
@@ -1798,11 +1688,11 @@ public class GroupsController(AppDbContext db) : ControllerBase
             .FirstOrDefaultAsync(e => e.Type == CalendarEventType.HomeGroup && e.HomeGroupId == group.Id && e.IsRecurring);
 
         var hasMeeting = !string.IsNullOrEmpty(group.MeetingDay) &&
-                         UkrDays.TryGetValue(group.MeetingDay, out var dow);
+                         MeetingScheduleService.TryParseDay(group.MeetingDay, out var dow);
 
         if (hasMeeting)
         {
-            UkrDays.TryGetValue(group.MeetingDay!, out var dayOfWeek);
+            MeetingScheduleService.TryParseDay(group.MeetingDay, out var dayOfWeek);
             TimeOnly.TryParse(group.MeetingTime, out var startTime);
             TimeOnly? endTime = TimeOnly.TryParse(group.MeetingEndTime, out var et) ? et : null;
 

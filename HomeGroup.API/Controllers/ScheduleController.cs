@@ -2,6 +2,7 @@ using HomeGroup.API.Authorization;
 using HomeGroup.API.Data;
 using HomeGroup.API.Models.DTOs.Schedule;
 using HomeGroup.API.Models.Entities;
+using HomeGroup.API.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -11,20 +12,8 @@ namespace HomeGroup.API.Controllers;
 [ApiController]
 [Route("api/v1/groups/{groupId}/schedule")]
 [Authorize]
-public class ScheduleController(AppDbContext db) : ControllerBase
+public class ScheduleController(AppDbContext db, MeetingScheduleService schedule) : ControllerBase
 {
-    private static readonly Dictionary<string, DayOfWeek> UkrDays = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["Понеділок"] = DayOfWeek.Monday,
-        ["Вівторок"] = DayOfWeek.Tuesday,
-        ["Середа"] = DayOfWeek.Wednesday,
-        ["Четвер"] = DayOfWeek.Thursday,
-        ["Пʼятниця"] = DayOfWeek.Friday,
-        ["П'ятниця"] = DayOfWeek.Friday,
-        ["Субота"] = DayOfWeek.Saturday,
-        ["Неділя"] = DayOfWeek.Sunday,
-    };
-
     [HttpGet]
     [RequirePermission("groups.schedule.manage")]
     public async Task<ActionResult<List<ScheduleWeekDto>>> GetSchedule(
@@ -34,8 +23,12 @@ public class ScheduleController(AppDbContext db) : ControllerBase
     {
         var group = await db.HomeGroups.FirstOrDefaultAsync(g => g.Id == groupId);
         if (group is null) return NotFound();
-        if (!UkrDays.TryGetValue(group.MeetingDay ?? "", out var meetingDow))
+        if (!MeetingScheduleService.TryParseDay(group.MeetingDay, out var meetingDow))
             return BadRequest(new { message = "У групи не вказано день зустрічі" });
+
+        // Whole weeks: an override can sit on any day, also outside a range that cuts a week
+        from = MeetingScheduleService.WeekMonday(from);
+        to = MeetingScheduleService.WeekMonday(to).AddDays(6);
 
         var events = await db.CalendarEvents
             .Where(e => e.HomeGroupId == groupId
@@ -59,7 +52,7 @@ public class ScheduleController(AppDbContext db) : ControllerBase
             .ToListAsync();
         var attCountByDate = attCounts.ToDictionary(x => x.Date, x => x.Count);
 
-        var firstMonday = SnapToMonday(from);
+        var firstMonday = MeetingScheduleService.WeekMonday(from);
         var weeks = new List<ScheduleWeekDto>();
 
         for (var weekStart = firstMonday; weekStart <= to; weekStart = weekStart.AddDays(7))
@@ -70,7 +63,12 @@ public class ScheduleController(AppDbContext db) : ControllerBase
 
             var weekEvents = events.Where(e => e.Date >= weekStart && e.Date <= weekEnd).ToList();
             var realEvent = weekEvents.FirstOrDefault(e => e.IsHomeGroupMeeting == true);
-            var cancelEvent = weekEvents.FirstOrDefault(e => e.IsHomeGroupMeeting == false);
+            // A meeting moved within the week and then cancelled leaves both a "moved away" marker
+            // and a cancellation: the cancellation is what describes the week.
+            var cancelEvent = weekEvents
+                .Where(e => e.IsHomeGroupMeeting == false)
+                .OrderBy(e => e.MovedToDate.HasValue)
+                .FirstOrDefault();
 
             string status = "default";
             string? effectiveDate = defaultDate.ToString("yyyy-MM-dd");
@@ -82,7 +80,7 @@ public class ScheduleController(AppDbContext db) : ControllerBase
                 effectiveDate = realEvent.Date!.Value.ToString("yyyy-MM-dd");
                 if (realEvent.MovedFromDate.HasValue)
                 {
-                    var sourceInSameWeek = SnapToMonday(realEvent.MovedFromDate.Value) == weekStart;
+                    var sourceInSameWeek = MeetingScheduleService.WeekMonday(realEvent.MovedFromDate.Value) == weekStart;
                     movedFromDate = realEvent.MovedFromDate.Value.ToString("yyyy-MM-dd");
                     status = sourceInSameWeek ? "rescheduled_internal" : "moved_in";
                 }
@@ -194,131 +192,7 @@ public class ScheduleController(AppDbContext db) : ControllerBase
             return BadRequest(new { message = "Некоректна дата" });
         if (fromDate == toDate) return BadRequest(new { message = "Дати збігаються" });
 
-        // 1. Upsert real event at toDate
-        var toEvent = await db.CalendarEvents.FirstOrDefaultAsync(e =>
-            e.HomeGroupId == groupId && e.Type == CalendarEventType.HomeGroup
-            && !e.IsRecurring && e.Date == toDate);
-
-        // Determine time
-        TimeOnly? startTime = null;
-        TimeOnly? endTime = null;
-        if (!string.IsNullOrEmpty(group.MeetingTime) && TimeOnly.TryParse(group.MeetingTime, out var grpStart))
-        {
-            startTime = grpStart;
-            if (!string.IsNullOrEmpty(group.MeetingEndTime) && TimeOnly.TryParse(group.MeetingEndTime, out var grpEnd))
-                endTime = grpEnd;
-        }
-
-        // Preserve room from source if present
-        long? transferredRoomId = null;
-        var fromEvent = await db.CalendarEvents.FirstOrDefaultAsync(e =>
-            e.HomeGroupId == groupId && e.Type == CalendarEventType.HomeGroup
-            && !e.IsRecurring && e.Date == fromDate);
-        if (fromEvent is not null && fromEvent.IsHomeGroupMeeting != false)
-            transferredRoomId = fromEvent.RoomId;
-
-        if (toEvent is not null)
-        {
-            toEvent.IsHomeGroupMeeting = true;
-            toEvent.MovedFromDate = fromDate;
-            toEvent.MovedToDate = null;
-            if (startTime.HasValue) toEvent.StartTime = startTime;
-            if (endTime.HasValue) toEvent.EndTime = endTime;
-            if (transferredRoomId.HasValue && !toEvent.RoomId.HasValue) toEvent.RoomId = transferredRoomId;
-        }
-        else
-        {
-            db.CalendarEvents.Add(new CalendarEvent
-            {
-                Type = CalendarEventType.HomeGroup,
-                HomeGroupId = groupId,
-                IsRecurring = false,
-                Date = toDate,
-                IsHomeGroupMeeting = true,
-                MovedFromDate = fromDate,
-                Title = group.Name,
-                StartTime = startTime,
-                EndTime = endTime,
-                RoomId = transferredRoomId,
-            });
-        }
-
-        // 2. Upsert shadow cancellation at fromDate
-        if (fromEvent is not null)
-        {
-            fromEvent.IsHomeGroupMeeting = false;
-            fromEvent.MovedToDate = toDate;
-            fromEvent.MovedFromDate = null;
-            fromEvent.RoomId = null;
-        }
-        else
-        {
-            db.CalendarEvents.Add(new CalendarEvent
-            {
-                Type = CalendarEventType.HomeGroup,
-                HomeGroupId = groupId,
-                IsRecurring = false,
-                Date = fromDate,
-                IsHomeGroupMeeting = false,
-                MovedToDate = toDate,
-                Title = group.Name,
-            });
-        }
-
-        // 3. Move plan if requested
-        if (request.MovePlan)
-        {
-            var fromDateStr = fromDate.ToString("yyyy-MM-dd");
-            var toDateStr = toDate.ToString("yyyy-MM-dd");
-            var plan = await db.MeetingPlans
-                .FirstOrDefaultAsync(p => p.HomeGroupId == groupId && p.MeetingDate == fromDateStr);
-            if (plan is not null)
-            {
-                var existing = await db.MeetingPlans
-                    .Include(p => p.Blocks)
-                    .FirstOrDefaultAsync(p => p.HomeGroupId == groupId && p.MeetingDate == toDateStr);
-                if (existing is not null)
-                {
-                    db.MeetingPlanBlocks.RemoveRange(existing.Blocks);
-                    db.MeetingPlans.Remove(existing);
-                }
-                plan.MeetingDate = toDateStr;
-                plan.OriginalMeetingDate ??= fromDateStr;
-                plan.UpdatedAt = DateTime.UtcNow;
-            }
-        }
-
-        // 4. Move attendance records (and meta) if requested — re-assign MeetingDate from → to
-        if (request.MoveAttendance)
-        {
-            var attendancesAtFrom = await db.Attendances
-                .Where(a => a.HomeGroupId == groupId && a.MeetingDate == fromDate)
-                .ToListAsync();
-
-            if (attendancesAtFrom.Count > 0)
-            {
-                // Remove any existing attendance at toDate to avoid unique-index conflicts
-                var attendancesAtTo = await db.Attendances
-                    .Where(a => a.HomeGroupId == groupId && a.MeetingDate == toDate)
-                    .ToListAsync();
-                db.Attendances.RemoveRange(attendancesAtTo);
-
-                foreach (var a in attendancesAtFrom)
-                    a.MeetingDate = toDate;
-            }
-
-            // Move meta too (guest count, notes)
-            var metaAtFrom = await db.AttendanceMetas
-                .FirstOrDefaultAsync(m => m.HomeGroupId == groupId && m.MeetingDate == fromDate);
-            if (metaAtFrom is not null)
-            {
-                var metaAtTo = await db.AttendanceMetas
-                    .FirstOrDefaultAsync(m => m.HomeGroupId == groupId && m.MeetingDate == toDate);
-                if (metaAtTo is not null) db.AttendanceMetas.Remove(metaAtTo);
-                metaAtFrom.MeetingDate = toDate;
-            }
-        }
-
+        await schedule.MoveAsync(group, fromDate, toDate, null, request.MovePlan, request.MoveAttendance);
         await db.SaveChangesAsync();
         return Ok();
     }
@@ -397,11 +271,5 @@ public class ScheduleController(AppDbContext db) : ControllerBase
 
         await db.SaveChangesAsync();
         return NoContent();
-    }
-
-    private static DateOnly SnapToMonday(DateOnly date)
-    {
-        var offset = ((int)date.DayOfWeek - (int)DayOfWeek.Monday + 7) % 7;
-        return date.AddDays(-offset);
     }
 }

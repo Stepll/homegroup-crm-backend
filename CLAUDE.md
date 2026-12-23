@@ -158,12 +158,14 @@ Dockerfile
   - `PUT /people/:id` → при зміні `PrimaryGroupId` оновлює `HomeGroupMembers`
   - `PUT /groups/:id/members/sync` → при додаванні/видаленні членів оновлює `PrimaryGroupId` людей
 
-### Next Meeting Override (legacy)
-`HomeGroupEntity.NextMeetingOverrideDate` (string?, "yyyy-MM-dd") — застаріле поле, конвертується
-при старті в CalendarEvent override (`MigrateLegacyScheduleData` у `Program.cs`).
-- `PUT /groups/:id/next-meeting` (cabinet's "Перенести" button) ще працює, але створює
-  CalendarEvent override напряму без використання поля
-- `PUT /groups/:id/skip-meeting` — бекенд сам обчислює наступний коректний день тижня
+### MeetingScheduleService — єдине джерело дат зустрічей
+`Services/MeetingScheduleService.cs` рахує наступну/попередню зустріч з дня групи + CalendarEvent overrides.
+Його використовують список груп, кабінет, skip/next-meeting, move-options і ScheduleController.
+Не рахувати дати зустрічей окремо: інакше кабінет, бот і сторінка «Графік» знову розійдуться.
+- `NextMeetingOverrideDate` більше ніхто не читає; старі значення при старті конвертує `MigrateLegacyScheduleData`
+- `PUT /groups/:id/next-meeting` і `POST /schedule/move` мають спільну реалізацію `MoveAsync`
+- Override у тижні замінює звичайну зустріч цього тижня
+- При зміні дня/часу групи майбутні бронювання переносяться (`RealignFutureBookings`)
 
 ### Schedule Overrides (новий механізм)
 Перенос/скасування зустрічей живуть як non-recurring HomeGroup `CalendarEvent`:
@@ -226,16 +228,8 @@ Permission: `groups.schedule.manage`
   (ExpiresAt = NOW()).
 - `StartedByUserId?` — хто запустив (nullable, SetNull on delete)
 
-### Kyiv Timezone in GroupsController
-Всі обчислення дат у `GroupsController` використовують Kyiv timezone (не UTC):
-```csharp
-private static readonly TimeZoneInfo KyivTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Kyiv");
-private static (DateOnly Today, TimeOnly NowTime) KyivNow() { ... }
-private static DateOnly KyivToday() => KyivNow().Today;
-```
-Це важливо для `ComputeNextMeeting` / `ComputeLastMeeting` / `prevScheduledMeetingDate`:
-зустрічі відбуваються по місцевому часу Kyiv, UTC-порівняння давало неправильні результати
-(авто-відмітка не спрацьовувала якщо зустріч о 18:00 Kyiv = 15:00 UTC).
+### Kyiv Timezone
+Час зустрічей зберігається за Києвом. «Сьогодні» і «зараз» брати з `MeetingScheduleService.KyivToday()` / `KyivNow()`, не з UTC.
 
 ## API Endpoints
 
@@ -346,6 +340,7 @@ POST   /api/v1/groups/:id/plans                — upsert (видаляє ста
 DELETE /api/v1/groups/:id/plans/date/:date
 
 PUT    /api/v1/groups/:id/next-meeting         — { date?, oldDate? } → override + опційно переміщає план
+GET    /api/v1/groups/:id/move-options         → дні для перенесення: { date, conflicts[], replacesMeetingDate? }
 PUT    /api/v1/groups/:id/skip-meeting         → обчислює наступний день тижня після поточного next-meeting
 
 GET    /api/v1/groups/:id/notif-settings       → NotifSettingsDto [page.cabinet]
@@ -461,6 +456,8 @@ DELETE /api/v1/calendar/events/:id
 POST   /api/v1/google-calendar/sync — fetches events from Google Calendar, upserts as Type=Google
                                       preserves existing RoomId, deletes removed events
                                       env: Google:CalendarId, Google:ServiceAccountJson
+Автоматично: GoogleCalendarDailySync — через 30 с після старту і щодня о 06:00 за Києвом,
+при помилці повтор кожні 30 хв. Події, старші за місяць, не видаляються.
 ```
 
 ### Rooms
@@ -546,13 +543,6 @@ Admins в результаті мають `IsAdmin=true` і `UserId` (id юзе�
 
 ### Cabinet org team — roles
 `GetCabinet` включає `UserRoles.ThenInclude(Role)` для orgTeam і повертає першу роль як `CabinetRoleTag(Name, Color)`.
-
-### ComputeNextMeeting / ComputeLastMeeting
-Симетричні: в день зустрічі повертають today якщо meeting time ще не настав
-(або last=today якщо вже настав).
-- `ComputeNextMeeting`: повертає `today.AddDays(daysUntil)`. `daysUntil=0` означає сьогодні.
-  Якщо today=meeting day і `nowTime >= mt` → `daysUntil=7` (наступний тиждень).
-- `ComputeLastMeeting`: дзеркально — `daysAgo=0` сьогодні, `daysAgo=7` тиждень тому.
 
 ### Cabinet stale-booking cleanup
 `GetCabinet` чистить ТІЛЬКИ minулі чисті кімнатні бронювання — `IsHomeGroupMeeting IS NULL`

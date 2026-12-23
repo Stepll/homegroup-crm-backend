@@ -16,6 +16,8 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
 builder.Services.AddScoped<JwtService>();
 builder.Services.AddScoped<GoogleCalendarSyncService>();
+builder.Services.AddHostedService<GoogleCalendarDailySync>();
+builder.Services.AddScoped<MeetingScheduleService>();
 builder.Services.AddScoped<AttendanceExcelService>();
 
 var jwtSecret = builder.Configuration["Jwt:Secret"]

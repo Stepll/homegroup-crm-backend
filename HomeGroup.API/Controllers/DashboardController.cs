@@ -3,6 +3,7 @@ using HomeGroup.API.Authorization;
 using HomeGroup.API.Data;
 using HomeGroup.API.Models.DTOs.Dashboard;
 using HomeGroup.API.Models.Entities;
+using HomeGroup.API.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -26,7 +27,7 @@ public class DashboardController(AppDbContext db) : ControllerBase
         if (visibleGroupIds is not null && groupId.HasValue && !visibleGroupIds.Contains(groupId.Value))
             return Ok(new List<InactiveMemberDto>());
 
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var today = MeetingScheduleService.KyivToday();
         var sixMonthsAgo = today.AddMonths(-6);
 
         var query = db.Attendances
@@ -160,7 +161,7 @@ public class DashboardController(AppDbContext db) : ControllerBase
 
         if (ids.Count == 0) return Ok(new List<GroupComparisonSeries>());
 
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var today = MeetingScheduleService.KyivToday();
         var periodStart = period switch
         {
             "1m" => today.AddMonths(-1),
@@ -222,7 +223,7 @@ public class DashboardController(AppDbContext db) : ControllerBase
 
         var groupIdsList = groups.Select(g => g.Id).ToList();
 
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var today = MeetingScheduleService.KyivToday();
         var sixMonthsAgo = today.AddMonths(-6);
 
         var attendance = await db.Attendances
