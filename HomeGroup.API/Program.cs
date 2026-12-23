@@ -1,6 +1,7 @@
 using System.Text;
 using HomeGroup.API.Data;
 using HomeGroup.API.Services;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
@@ -23,7 +24,16 @@ builder.Services.AddScoped<AttendanceExcelService>();
 var jwtSecret = builder.Configuration["Jwt:Secret"]
     ?? throw new InvalidOperationException("Jwt:Secret is not configured");
 
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+// "Bearer hg_..." — особистий MCP-токен (Claude / ChatGPT), інакше звичайний JWT
+builder.Services.AddAuthentication("JwtOrMcp")
+    .AddPolicyScheme("JwtOrMcp", "JWT or MCP token", options =>
+    {
+        options.ForwardDefaultSelector = context =>
+            McpTokens.FromHeader(context.Request.Headers.Authorization.ToString()) is not null
+                ? McpTokens.Scheme
+                : JwtBearerDefaults.AuthenticationScheme;
+    })
+    .AddScheme<AuthenticationSchemeOptions, McpTokenAuthHandler>(McpTokens.Scheme, null)
     .AddJwtBearer(options =>
     {
         options.TokenValidationParameters = new TokenValidationParameters
@@ -88,6 +98,7 @@ app.UseSwaggerUI();
 
 app.UseCors("Frontend");
 app.UseAuthentication();
+app.Use(McpTokens.BlockSensitive);
 app.UseAuthorization();
 app.MapControllers();
 

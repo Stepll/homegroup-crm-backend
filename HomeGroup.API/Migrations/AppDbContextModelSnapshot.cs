@@ -575,6 +575,41 @@ namespace HomeGroup.API.Migrations
                     b.ToTable("MeetingPlans");
                 });
 
+            modelBuilder.Entity("HomeGroup.API.Models.Entities.McpToken", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastUsedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("McpTokens");
+                });
+
             modelBuilder.Entity("HomeGroup.API.Models.Entities.MeetingPlanBlock", b =>
                 {
                     b.Property<long>("Id")
@@ -1372,6 +1407,17 @@ namespace HomeGroup.API.Migrations
                         .IsRequired();
 
                     b.Navigation("HomeGroup");
+                });
+
+            modelBuilder.Entity("HomeGroup.API.Models.Entities.McpToken", b =>
+                {
+                    b.HasOne("HomeGroup.API.Models.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("HomeGroup.API.Models.Entities.MeetingPlanBlock", b =>

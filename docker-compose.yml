@@ -17,6 +17,7 @@ services:
       - Google__CalendarId=${GOOGLE_CALENDAR_ID}
       - Google__ServiceAccountJson=${GOOGLE_SERVICE_ACCOUNT_JSON}
       - BOT_TOKEN=${BOT_TOKEN}
+      - Mcp__PublicUrl=${MCP_PUBLIC_URL:-https://homegroup-crm.duckdns.org/mcp}
     depends_on:
       db:
         condition: service_healthy

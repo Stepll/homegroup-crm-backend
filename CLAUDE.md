@@ -847,6 +847,23 @@ Export — Excel з окремим аркушем на кожен тип под�
 Нова вкладка "Служіння" в мобайл-меню та пункт "Служіння" в десктоп-меню,
 обидва захищені `church.attendance.view`.
 
+### MCP-токени (Claude / ChatGPT)
+`McpToken` — особистий токен для підключення CRM до ШІ-асистента як MCP-конектора:
+- `UserId` (FK → Users, Cascade), `Name`, `TokenHash` (SHA-256, unique), `CreatedAt`, `LastUsedAt?` (оновлюється не частіше разу на хвилину).
+- Сам токен (`hg_` + 43 символи base64url) показується один раз; посилання конектора = `Mcp:PublicUrl` + `/` + токен
+  (env `MCP_PUBLIC_URL`, за замовчуванням `https://homegroup-crm.duckdns.org/mcp`).
+- Автентифікація: policy scheme `JwtOrMcp` — `Bearer hg_...` іде в `McpTokenAuthHandler` (claims як у JWT через
+  `JwtService.BuildClaims`, права з поточних ролей + `amr=mcp`), інакше JwtBearer.
+- `McpTokens.BlockSensitive` (після `UseAuthentication`): з MCP-токеном 403 на `*/set-password`, `/api/v1/auth*`
+  і `/api/v1/admins/me/mcp-tokens*`.
+- Сам MCP-сервер — Python, репо `telegram_mcp` (`homegroup_mcp`), на VPS порт 3507; nginx сайту CRM проксує `location /mcp/`.
+
+```
+GET    /api/v1/admins/me/mcp-tokens        → { mcpUrl, tokens: [{id, name, createdAt, lastUsedAt}] }
+POST   /api/v1/admins/me/mcp-tokens        — { name } → { id, name, createdAt, token, connectorUrl } (до 10 на користувача)
+DELETE /api/v1/admins/me/mcp-tokens/:id    → 204
+```
+
 ## TODO
 
 - [ ] Опіка (Oversight) — configurable list

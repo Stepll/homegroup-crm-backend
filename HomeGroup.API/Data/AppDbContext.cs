@@ -33,6 +33,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<AttendanceImport> AttendanceImports => Set<AttendanceImport>();
     public DbSet<AnonymousPoll> AnonymousPolls => Set<AnonymousPoll>();
     public DbSet<ChurchServiceRecord> ChurchServiceRecords => Set<ChurchServiceRecord>();
+    public DbSet<McpToken> McpTokens => Set<McpToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -308,6 +309,19 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         modelBuilder.Entity<AnonymousPoll>()
             .HasIndex(p => new { p.HomeGroupId, p.ExpiresAt });
+
+        modelBuilder.Entity<McpToken>()
+            .HasOne(t => t.User)
+            .WithMany()
+            .HasForeignKey(t => t.UserId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<McpToken>()
+            .HasIndex(t => t.TokenHash)
+            .IsUnique();
+
+        modelBuilder.Entity<McpToken>()
+            .HasIndex(t => t.UserId);
 
         modelBuilder.Entity<ChurchServiceRecord>()
             .HasOne(r => r.CreatedByUser)
