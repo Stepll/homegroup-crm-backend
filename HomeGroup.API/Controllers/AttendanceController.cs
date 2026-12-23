@@ -455,11 +455,17 @@ public class AttendanceController(AppDbContext db) : ControllerBase
             .Include(m => m.Person)
             .ToListAsync();
 
-        var userMembers = await db.UserHomeGroups
-            .Where(u => u.HomeGroupId == groupId)
-            .Include(u => u.User)
-            .Where(u => u.UserId != 0)
+        // Admin members are those whose PrimaryGroupId == groupId (same as GetMembers endpoint).
+        // UserHomeGroups is visibility, not membership — using it here would incorrectly include
+        // admins who can only see the group but don't belong to it.
+        var adminUsers = await db.Users
+            .Where(u => u.PrimaryGroupId == groupId && u.Id != 0)
             .ToListAsync();
+
+        var adminUserIds = adminUsers.Select(u => u.Id).ToList();
+        var adminJoinDates = await db.UserHomeGroups
+            .Where(uhg => uhg.HomeGroupId == groupId && adminUserIds.Contains(uhg.UserId))
+            .ToDictionaryAsync(uhg => uhg.UserId, uhg => (DateTime?)uhg.AssignedAt);
 
         // Load all attendance records for these dates
         var attendanceRecords = await db.Attendances
@@ -489,7 +495,7 @@ public class AttendanceController(AppDbContext db) : ControllerBase
         var members = new List<AttendanceTableMember>();
 
         var currentPersonIds = personMembers.Select(p => p.PersonId).ToHashSet();
-        var currentUserIds = userMembers.Select(u => u.UserId).ToHashSet();
+        var currentUserIds = adminUsers.Select(u => u.Id).ToHashSet();
 
         foreach (var pm in personMembers)
         {
@@ -509,20 +515,21 @@ public class AttendanceController(AppDbContext db) : ControllerBase
                 rate, attendanceMap));
         }
 
-        foreach (var um in userMembers)
+        foreach (var admin in adminUsers)
         {
             var attendanceMap = BuildAttendanceMap(
                 dates,
-                attendanceRecords.Where(a => a.UserId == um.UserId).ToList());
+                attendanceRecords.Where(a => a.UserId == admin.Id).ToList());
 
             var rate = CalcRate(
-                allAttendance.Where(a => a.UserId == um.UserId).ToList(),
+                allAttendance.Where(a => a.UserId == admin.Id).ToList(),
                 cancelledDates);
 
+            adminJoinDates.TryGetValue(admin.Id, out var joinedAt);
             members.Add(new AttendanceTableMember(
-                null, um.UserId,
-                um.User.Name, um.User.LastName,
-                DateOnly.FromDateTime(um.AssignedAt).ToString("yyyy-MM-dd"),
+                null, admin.Id,
+                admin.Name, admin.LastName,
+                joinedAt.HasValue ? DateOnly.FromDateTime(joinedAt.Value).ToString("yyyy-MM-dd") : DateOnly.FromDateTime(admin.CreatedAt).ToString("yyyy-MM-dd"),
                 null,
                 rate, attendanceMap));
         }
